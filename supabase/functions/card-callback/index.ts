@@ -9,10 +9,12 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
+const DEFAULT_MUATHETOT_KEY = "3193627e181a2bd073284292c910cd29";
+
 async function md5(message: string): Promise<string> {
   const msgUint8 = new TextEncoder().encode(message);
   const hashBuffer = await crypto.subtle.digest("MD5", msgUint8);
-  return new TextDecoder().decode(hexEncode(new Uint8Array(hashBuffer)));
+  return new TextDecoder().decode(hexEncode(new Uint8Array(hashBuffer))).toLowerCase();
 }
 
 serve(async (req) => {
@@ -23,29 +25,40 @@ serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const GTF_PARTNER_KEY = Deno.env.get("GTF_PARTNER_KEY");
+    const MUATHETOT_PARTNER_KEY =
+      Deno.env.get("MUATHETOT_PARTNER_KEY") || DEFAULT_MUATHETOT_KEY;
     const TSR_PARTNER_KEY = Deno.env.get("TSR_PARTNER_KEY");
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Parse callback data - could be form-urlencoded or JSON
-    let data: Record<string, string>;
+    // Parse callback data - hỗ trợ GET query params, form-urlencoded hoặc JSON
+    let data: Record<string, string> = {};
+    const url = new URL(req.url);
+    url.searchParams.forEach((value, key) => {
+      data[key] = value;
+    });
+
     const contentType = req.headers.get("content-type") || "";
-    
-    if (contentType.includes("application/x-www-form-urlencoded")) {
-      const formData = await req.formData();
-      data = {};
-      formData.forEach((value, key) => {
-        data[key] = value.toString();
-      });
-    } else if (contentType.includes("application/json")) {
-      data = await req.json();
-    } else {
-      // Try to parse as form data from URL
-      const body = await req.text();
-      data = {};
-      new URLSearchParams(body).forEach((value, key) => {
-        data[key] = value;
-      });
+    if (req.method !== "GET") {
+      if (contentType.includes("application/x-www-form-urlencoded")) {
+        const formData = await req.formData();
+        formData.forEach((value, key) => {
+          data[key] = value.toString();
+        });
+      } else if (contentType.includes("application/json")) {
+        const jsonBody = await req.json();
+        Object.entries(jsonBody || {}).forEach(([key, value]) => {
+          if (value !== undefined && value !== null) {
+            data[key] = String(value);
+          }
+        });
+      } else {
+        const body = await req.text();
+        if (body.trim()) {
+          new URLSearchParams(body).forEach((value, key) => {
+            data[key] = value;
+          });
+        }
+      }
     }
 
     console.log("Card callback received:", data);
@@ -58,8 +71,6 @@ serve(async (req) => {
       amount,
       code: card_code,
       serial: card_serial,
-      telco,
-      trans_id,
       callback_sign,
       message,
     } = data;
@@ -71,10 +82,15 @@ serve(async (req) => {
       );
     }
 
-    // Verify callback_sign if we have partner_key
-    if ((GTF_PARTNER_KEY || TSR_PARTNER_KEY) && callback_sign && card_code && card_serial) {
-      const validSigns = await Promise.all([GTF_PARTNER_KEY, TSR_PARTNER_KEY].filter(Boolean).map((key) => md5(key! + card_code + card_serial)));
-      if (!validSigns.includes(callback_sign)) {
+    // Verify callback_sign nếu có partner_key
+    const partnerKeys = [MUATHETOT_PARTNER_KEY, TSR_PARTNER_KEY].filter(
+      (k): k is string => Boolean(k)
+    );
+    if (partnerKeys.length > 0 && callback_sign && card_code && card_serial) {
+      const validSigns = await Promise.all(
+        partnerKeys.map((key) => md5(key + card_code + card_serial))
+      );
+      if (!validSigns.includes(callback_sign.toLowerCase())) {
         console.error("Invalid callback_sign!", { received: callback_sign });
         return new Response(
           JSON.stringify({ error: "Invalid signature" }),
@@ -83,7 +99,7 @@ serve(async (req) => {
       }
     }
 
-    // Find the topup_request by request_id
+    // Tìm đơn nạp theo request_id
     const { data: topupRequest, error: findError } = await supabase
       .from("topup_requests")
       .select("*")
@@ -98,7 +114,7 @@ serve(async (req) => {
       );
     }
 
-    // Already processed
+    // Đã xử lý rồi thì bỏ qua để chống cộng trùng
     if (topupRequest.status !== "pending") {
       return new Response(
         JSON.stringify({ success: true, message: "Already processed" }),
@@ -110,12 +126,10 @@ serve(async (req) => {
     const actualValue = parseInt(value || amount || "0");
     const declaredVal = parseInt(declared_value || "0");
 
-    // Status codes: 1 = success, 2 = wrong amount, 3 = failed/invalid
+    // Status codes: 1 = đúng mệnh giá, 2 = sai mệnh giá, 3/khác = lỗi
     if (cardStatus === 1 || cardStatus === 2) {
-      // Card is valid - credit the actual value (after 20% tax)
       const creditAmount = Math.floor(actualValue * 0.8);
 
-      // Get user profile and update balance
       const { data: profile } = await supabase
         .from("profiles")
         .select("balance")
@@ -125,34 +139,33 @@ serve(async (req) => {
       if (profile) {
         await supabase
           .from("profiles")
-          .update({ balance: profile.balance + creditAmount })
+          .update({ balance: Number(profile.balance || 0) + creditAmount })
           .eq("user_id", topupRequest.user_id);
       }
 
-      // Update topup_request
-      const resultNote = cardStatus === 2
-        ? `Thẻ đúng nhưng sai mệnh giá. Khai báo: ${declaredVal}, Thực tế: ${actualValue}. Cộng ${creditAmount}đ`
-        : `Thẻ hợp lệ. Mệnh giá: ${actualValue}. Cộng ${creditAmount}đ`;
+      const resultNote =
+        cardStatus === 2
+          ? `Thẻ đúng nhưng sai mệnh giá. Khai báo: ${declaredVal}, Thực tế: ${actualValue}. Cộng ${creditAmount}đ`
+          : `Thẻ hợp lệ. Mệnh giá: ${actualValue}. Cộng ${creditAmount}đ`;
 
       await supabase
         .from("topup_requests")
         .update({
           status: "approved",
           card_result: JSON.stringify({ ...data, credit_amount: creditAmount }),
-          note: topupRequest.note + ` | ${resultNote}`,
+          note: `${topupRequest.note || ""} | ${resultNote}`,
           amount: actualValue,
         })
         .eq("id", topupRequest.id);
 
       console.log(`Card approved for user ${topupRequest.user_id}: +${creditAmount}đ`);
     } else {
-      // Card failed (status 3 or other)
       await supabase
         .from("topup_requests")
         .update({
           status: "rejected",
           card_result: JSON.stringify(data),
-          note: topupRequest.note + ` | Thẻ không hợp lệ: ${message || "Thẻ sai hoặc đã sử dụng"}`,
+          note: `${topupRequest.note || ""} | Thẻ không hợp lệ: ${message || "Thẻ sai hoặc đã sử dụng"}`,
         })
         .eq("id", topupRequest.id);
 
