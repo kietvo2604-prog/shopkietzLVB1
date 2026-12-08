@@ -4,9 +4,10 @@ import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 
 /**
- * Listens to realtime changes on topup_requests for the current user.
- * Shows a toast when a card topup is approved (balance credited).
- * Silently ignores rejected cards.
+ * Lắng nghe realtime thay đổi trên topup_requests của user hiện tại.
+ * - Bắn toast khi nạp thẻ chuyển từ pending -> approved.
+ * - Bắn toast khi SePay insert trực tiếp đơn mới với status = approved.
+ * - Bỏ qua im lặng các giao dịch bị từ chối (rejected).
  */
 const TopupNotifier = () => {
   const { user } = useAuth();
@@ -14,8 +15,32 @@ const TopupNotifier = () => {
   useEffect(() => {
     if (!user) return;
 
+    const showSuccessToast = (record: any) => {
+      const amount = Number(record?.amount || 0);
+      const method = record?.method ? ` (${record.method})` : "";
+      toast.success(`💰 Nạp tiền thành công!${method}`, {
+        description: `Tài khoản đã được cộng ${amount.toLocaleString("vi-VN")}đ`,
+        duration: 8000,
+      });
+    };
+
     const channel = supabase
       .channel(`topup-notify-${user.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "topup_requests",
+          filter: `user_id=eq.${user.id}`,
+        },
+        (payload) => {
+          const newRecord = payload.new as any;
+          if (newRecord?.status === "approved") {
+            showSuccessToast(newRecord);
+          }
+        }
+      )
       .on(
         "postgres_changes",
         {
@@ -28,15 +53,9 @@ const TopupNotifier = () => {
           const newRecord = payload.new as any;
           const oldRecord = payload.old as any;
 
-          // Only trigger when status changes from pending to approved
-          if (oldRecord.status === "pending" && newRecord.status === "approved") {
-            const amount = newRecord.amount;
-            toast.success(`💰 Nạp tiền thành công!`, {
-              description: `Tài khoản đã được cộng ${amount?.toLocaleString("vi-VN")}đ`,
-              duration: 8000,
-            });
+          if (oldRecord?.status !== "approved" && newRecord?.status === "approved") {
+            showSuccessToast(newRecord);
           }
-          // Rejected cards → silently ignored (no notification)
         }
       )
       .subscribe();
