@@ -317,7 +317,6 @@ serve(async (req) => {
           status: "rejected",
           card_result: JSON.stringify({ ...data, credit_amount: 0 }),
           note: `${topupRequest.note || ""} | Thẻ lỗi (${cardStatus}): ${failReason} (Cộng 0đ)`,
-          amount: 0,
         })
         .eq("id", topupRequest.id);
 
