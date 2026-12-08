@@ -188,19 +188,17 @@ serve(async (req) => {
       }
     }
 
-    console.log("Card callback received:", data);
+    console.log("Card callback received:", req.method, data);
 
-    const {
-      status,
-      request_id,
-      declared_value,
-      value,
-      amount,
-      code: card_code,
-      serial: card_serial,
-      callback_sign,
-      message,
-    } = data;
+    const request_id = (data.request_id || "").trim();
+    const status = data.status;
+    const declared_value = data.declared_value;
+    const value = data.value;
+    const amount = data.amount;
+    const card_code = (data.code || "").trim();
+    const card_serial = (data.serial || "").trim();
+    const callback_sign = (data.callback_sign || "").trim().toLowerCase();
+    const message = data.message || "";
 
     if (!request_id) {
       return new Response(
@@ -214,8 +212,8 @@ serve(async (req) => {
     );
     if (partnerKeys.length > 0 && callback_sign && card_code && card_serial) {
       const validSigns = partnerKeys.map((key) => md5Hex(key + card_code + card_serial));
-      if (!validSigns.includes(callback_sign.toLowerCase())) {
-        console.error("Invalid callback_sign!", { received: callback_sign });
+      if (!validSigns.includes(callback_sign)) {
+        console.error("Invalid callback_sign!", { received: callback_sign, validSigns });
         return new Response(
           JSON.stringify({ error: "Invalid signature" }),
           { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -244,30 +242,56 @@ serve(async (req) => {
       );
     }
 
-    const cardStatus = parseInt(status || "0");
-    const actualValue = parseInt(value || amount || "0");
-    const declaredVal = parseInt(declared_value || "0");
+    const cardStatus = parseInt(status || "0", 10);
+    // Theo tài liệu muathetot.vn: value là mệnh giá thật xác nhận, amount là số tiền thực nhận về ví
+    const realCardValue = parseInt(value || "0", 10);
+    const declaredVal = parseInt(declared_value || "0", 10);
+    const providerReceivedAmount = parseInt(amount || "0", 10);
+
+    // 99 = PENDING (chờ xử lý), 1 = VALID_CARD (thẻ đúng), 2 = CARD_WRONG_VALUE (sai mệnh giá), 3 = INVALID_CARD, 4 = MAINTENANCE
+    if (cardStatus === 99) {
+      await supabase
+        .from("topup_requests")
+        .update({
+          card_result: JSON.stringify(data),
+          note: `${topupRequest.note || ""} | Đang chờ xử lý (PENDING)`,
+        })
+        .eq("id", topupRequest.id);
+
+      return new Response(
+        JSON.stringify({ success: true, status: "pending" }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     if (cardStatus === 1 || cardStatus === 2) {
-      const creditAmount = Math.floor(actualValue * 0.8);
+      const baseValue = realCardValue > 0 ? realCardValue : declaredVal;
+      const creditAmount =
+        providerReceivedAmount > 0
+          ? providerReceivedAmount
+          : baseValue > 0
+          ? Math.floor(baseValue * 0.8)
+          : 0;
 
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("balance")
-        .eq("user_id", topupRequest.user_id)
-        .single();
-
-      if (profile) {
-        await supabase
+      if (creditAmount > 0) {
+        const { data: profile } = await supabase
           .from("profiles")
-          .update({ balance: Number(profile.balance || 0) + creditAmount })
-          .eq("user_id", topupRequest.user_id);
+          .select("balance")
+          .eq("user_id", topupRequest.user_id)
+          .single();
+
+        if (profile) {
+          await supabase
+            .from("profiles")
+            .update({ balance: Number(profile.balance || 0) + creditAmount })
+            .eq("user_id", topupRequest.user_id);
+        }
       }
 
       const resultNote =
         cardStatus === 2
-          ? `Thẻ đúng nhưng sai mệnh giá. Khai báo: ${declaredVal}, Thực tế: ${actualValue}. Cộng ${creditAmount}đ`
-          : `Thẻ hợp lệ. Mệnh giá: ${actualValue}. Cộng ${creditAmount}đ`;
+          ? `Thẻ đúng nhưng sai mệnh giá. Khai báo: ${declaredVal}, Thực tế: ${realCardValue}. Cộng ${creditAmount}đ`
+          : `Thẻ hợp lệ (${message || "VALID_CARD"}). Mệnh giá: ${baseValue}. Cộng ${creditAmount}đ`;
 
       await supabase
         .from("topup_requests")
@@ -275,22 +299,29 @@ serve(async (req) => {
           status: "approved",
           card_result: JSON.stringify({ ...data, credit_amount: creditAmount }),
           note: `${topupRequest.note || ""} | ${resultNote}`,
-          amount: actualValue,
+          amount: baseValue,
         })
         .eq("id", topupRequest.id);
 
       console.log(`Card approved for user ${topupRequest.user_id}: +${creditAmount}đ`);
     } else {
+      const failReason =
+        message ||
+        (cardStatus === 4
+          ? "Nhà mạng hoặc cổng xử lý đang bảo trì"
+          : "Thẻ không hợp lệ hoặc dữ liệu thẻ sai");
+
       await supabase
         .from("topup_requests")
         .update({
           status: "rejected",
-          card_result: JSON.stringify(data),
-          note: `${topupRequest.note || ""} | Thẻ không hợp lệ: ${message || "Thẻ sai hoặc đã sử dụng"}`,
+          card_result: JSON.stringify({ ...data, credit_amount: 0 }),
+          note: `${topupRequest.note || ""} | Thẻ lỗi (${cardStatus}): ${failReason} (Cộng 0đ)`,
+          amount: 0,
         })
         .eq("id", topupRequest.id);
 
-      console.log(`Card rejected for user ${topupRequest.user_id}`);
+      console.log(`Card rejected (0đ credited) for user ${topupRequest.user_id}: ${failReason}`);
     }
 
     return new Response(
