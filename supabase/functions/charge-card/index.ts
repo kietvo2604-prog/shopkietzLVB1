@@ -10,7 +10,6 @@ const MUATHETOT_PARTNER_ID = "1119454813";
 const MUATHETOT_PARTNER_KEY = "3193627e181a2bd073284292c910cd29";
 const MUATHETOT_ENDPOINT = "https://muathetot.vn/chargingws/v2";
 
-// Hàm MD5 thuần TypeScript tương thích 100% với Deno / Supabase Edge Functions
 function md5Hex(input: string): string {
   function rotl(x: number, n: number): number {
     return (x << n) | (x >>> (32 - n));
@@ -178,10 +177,11 @@ serve(async (req) => {
       .maybeSingle();
 
     const provider = apiSetting?.value === "thesieure" ? "thesieure" : "muathetot";
-    const partnerId =
+    const partnerId = String(
       provider === "thesieure"
         ? Deno.env.get("TSR_PARTNER_ID") || "13610068333"
-        : Deno.env.get("MUATHETOT_PARTNER_ID") || MUATHETOT_PARTNER_ID;
+        : Deno.env.get("MUATHETOT_PARTNER_ID") || MUATHETOT_PARTNER_ID
+    );
     const partnerKey =
       provider === "thesieure"
         ? Deno.env.get("TSR_PARTNER_KEY")
@@ -197,35 +197,47 @@ serve(async (req) => {
     const cleanCode = String(code).trim();
     const cleanSerial = String(serial).trim();
     const faceValue = parseInt(String(rawValue), 10);
-    const request_id = Date.now().toString() + Math.floor(Math.random() * 100000);
-    const signHex = md5Hex(partnerKey + cleanCode + cleanSerial);
+    const request_id = `SHOPKIETZ_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+    const command = "charging";
+    const telcoUpper = String(telco).trim().toUpperCase();
 
-    let endpoint = MUATHETOT_ENDPOINT;
-    let params: Record<string, string>;
+    const signHex =
+      provider === "thesieure"
+        ? md5Hex(partnerKey + cleanCode + cleanSerial)
+        : md5Hex(
+            partnerKey +
+              cleanCode +
+              command +
+              partnerId +
+              request_id +
+              cleanSerial +
+              telcoUpper
+          );
 
-    if (provider === "thesieure") {
-      endpoint = "https://thesieure.com/api/card";
-      params = {
-        partner_id: String(partnerId),
-        telco: String(telco).toLowerCase(),
-        code: cleanCode,
-        serial: cleanSerial,
-        face_value: String(faceValue),
-        request_id,
-        sign: signHex,
-      };
-    } else {
-      params = {
-        telco: String(telco).toUpperCase(),
-        code: cleanCode,
-        serial: cleanSerial,
-        amount: String(faceValue),
-        request_id,
-        partner_id: String(partnerId),
-        command: "charging",
-        sign: signHex,
-      };
-    }
+    const endpoint =
+      provider === "thesieure" ? "https://thesieure.com/api/card" : MUATHETOT_ENDPOINT;
+
+    const params: Record<string, string> =
+      provider === "thesieure"
+        ? {
+            partner_id: partnerId,
+            telco: String(telco).toLowerCase(),
+            code: cleanCode,
+            serial: cleanSerial,
+            face_value: String(faceValue),
+            request_id,
+            sign: signHex,
+          }
+        : {
+            command,
+            partner_id: partnerId,
+            request_id,
+            telco: telcoUpper,
+            amount: String(faceValue),
+            serial: cleanSerial,
+            code: cleanCode,
+            sign: signHex,
+          };
 
     const response = await fetch(endpoint, {
       method: "POST",
@@ -236,20 +248,18 @@ serve(async (req) => {
     const result = await response.json();
     console.log(`${provider} Response:`, result);
 
-    const { error: insertError } = await supabase
-      .from("topup_requests")
-      .insert({
-        user_id,
-        request_id,
-        telco: String(telco).toLowerCase(),
-        code: cleanCode,
-        serial: cleanSerial,
-        declared_value: faceValue,
-        status: "pending",
-        note: `Đã gửi thẻ lên ${provider}`,
-        card_result: JSON.stringify({ provider, ...result }),
-        created_at: new Date().toISOString(),
-      });
+    const { error: insertError } = await supabase.from("topup_requests").insert({
+      user_id,
+      request_id,
+      telco: String(telco).toLowerCase(),
+      code: cleanCode,
+      serial: cleanSerial,
+      declared_value: faceValue,
+      status: "pending",
+      note: `API: ${provider} | Seri: ${cleanSerial} | Mã: ${cleanCode}`,
+      card_result: JSON.stringify({ provider, ...result }),
+      created_at: new Date().toISOString(),
+    });
 
     if (insertError) {
       console.error("Insert error:", insertError);
