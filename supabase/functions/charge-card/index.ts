@@ -1,7 +1,7 @@
-import { serve } from "https://deno.land";
-import { createClient } from "https://esm.sh";
-import { crypto } from "https://deno.land";
-import { encode as hexEncode } from "https://deno.land";
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { crypto } from "https://deno.land/std@0.168.0/crypto/mod.ts";
+import { encode as hexEncode } from "https://deno.land/std@0.168.0/encoding/hex.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -14,7 +14,7 @@ async function md5(message: string): Promise<string> {
   const msgUint8 = new TextEncoder().encode(message);
   const hashBuffer = await crypto.subtle.digest("MD5", msgUint8);
   const hexType = hexEncode(new Uint8Array(hashBuffer));
-  return new TextDecoder().decode(hexType).toLowerCase(); // Đảm bảo chữ thường
+  return new TextDecoder().decode(hexType).toLowerCase();
 }
 
 serve(async (req) => {
@@ -25,7 +25,6 @@ serve(async (req) => {
   try {
     const { telco, code, serial, amount, user_id, topup_request_id } = await req.json();
 
-    // Kiểm tra đầu vào
     if (!telco || !code || !serial || !amount || !user_id) {
       return new Response(
         JSON.stringify({ error: "Missing required fields" }),
@@ -37,17 +36,26 @@ serve(async (req) => {
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Lấy thông tin cấu hình cổng gạch thẻ
+    // Lấy thông tin cấu hình cổng gạch thẻ (chỉ còn thesieure và muathetot)
     const { data: apiSetting } = await supabase
       .from("shop_settings")
       .select("value")
       .eq("key", "charge_card_api")
       .maybeSingle();
 
-    const provider = apiSetting?.value === "thesieure" ? "thesieure" : "gachthefast";
-    const partnerId = provider === "thesieure" ? Deno.env.get("TSR_PARTNER_ID") : Deno.env.get("GTF_PARTNER_ID");
-    const partnerKey = provider === "thesieure" ? Deno.env.get("TSR_PARTNER_KEY") : Deno.env.get("GTF_PARTNER_KEY");
-    const endpoint = provider === "thesieure" ? "https://thesieure.com" : "https://gachthefast.com";
+    const provider = apiSetting?.value === "thesieure" ? "thesieure" : "muathetot";
+    const partnerId =
+      provider === "thesieure"
+        ? Deno.env.get("TSR_PARTNER_ID")
+        : Deno.env.get("MUATHETOT_PARTNER_ID") || "1119454813";
+    const partnerKey =
+      provider === "thesieure"
+        ? Deno.env.get("TSR_PARTNER_KEY")
+        : Deno.env.get("MUATHETOT_PARTNER_KEY") || "3193627e181a2bd073284292c910cd29";
+    const endpoint =
+      provider === "thesieure"
+        ? "https://thesieure.com/chargingws/v2"
+        : "https://muathetot.vn/chargingws/v2";
 
     if (!partnerId || !partnerKey) {
       return new Response(
@@ -56,21 +64,21 @@ serve(async (req) => {
       );
     }
 
-    // Tạo request_id duy nhất
     const request_id = `${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
     const command = "charging";
-    const telcoUpper = telco.toUpperCase();
+    const telcoUpper = String(telco).trim().toUpperCase();
+    const cleanCode = String(code).trim();
+    const cleanSerial = String(serial).trim();
 
-    // SỬA LỖI TẠI ĐÂY: Chuỗi sign chuẩn API V2 của Thesieure và Gachthefast
-    const signString = partnerKey + code + serial;
+    // Chuỗi sign chuẩn API V2: md5(partner_key + code + serial)
+    const signString = partnerKey + cleanCode + cleanSerial;
     const sign = await md5(signString);
 
-    // Đóng gói FormData
     const formData = new URLSearchParams();
     formData.append("telco", telcoUpper);
-    formData.append("code", code);
-    formData.append("serial", serial);
-    formData.append("amount", amount.toString());
+    formData.append("code", cleanCode);
+    formData.append("serial", cleanSerial);
+    formData.append("amount", String(amount));
     formData.append("request_id", request_id);
     formData.append("partner_id", partnerId);
     formData.append("command", command);
@@ -78,12 +86,11 @@ serve(async (req) => {
 
     console.log(`Sending card to ${provider}:`, { telco: telcoUpper, amount, request_id });
 
-    // Gọi API
     const apiResponse = await fetch(endpoint, {
       method: "POST",
-      headers: { 
+      headers: {
         "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" // Tránh bị chặn bởi tường lửa một số bên
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
       },
       body: formData.toString(),
     });
@@ -91,11 +98,13 @@ serve(async (req) => {
     const result = await apiResponse.json();
     console.log(`${provider} response:`, result);
 
-    // Cập nhật trạng thái vào database Supabase
     if (topup_request_id) {
       await supabase
         .from("topup_requests")
-        .update({ request_id, card_result: JSON.stringify({ provider, ...result }) })
+        .update({
+          request_id,
+          card_result: JSON.stringify({ provider, ...result }),
+        })
         .eq("id", topup_request_id);
     }
 
