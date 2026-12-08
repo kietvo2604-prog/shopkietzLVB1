@@ -4,7 +4,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+    "authorization, x-client-info, apikey, content-type, x-api-key, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
 serve(async (req) => {
@@ -13,47 +13,98 @@ serve(async (req) => {
   }
 
   try {
-    const { transfer_content, amount, secret_key } = await req.json();
+    const rawBody = await req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== "object") {
+      return new Response(
+        JSON.stringify({ error: "Invalid JSON body" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
-    // 🔥 GIỮ LẠI secret key để bảo vệ
-    const WEBHOOK_SECRET = Deno.env.get("TOPUP_WEBHOOK_SECRET");
-    if (!WEBHOOK_SECRET || secret_key !== WEBHOOK_SECRET) {
+    // Hỗ trợ xác thực qua header (SePay API Key / Bearer / x-api-key) hoặc secret_key trong body
+    const webhookSecret = Deno.env.get("TOPUP_WEBHOOK_SECRET") || Deno.env.get("SEPAY_WEBHOOK_SECRET");
+    const authHeader = req.headers.get("authorization") || "";
+    const bearerToken = authHeader.toLowerCase().startsWith("apikey ")
+      ? authHeader.slice(7).trim()
+      : authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const headerApiKey = (req.headers.get("x-api-key") || "").trim();
+    const providedSecret = String(rawBody.secret_key || bearerToken || headerApiKey || "").trim();
+
+    if (webhookSecret && providedSecret !== webhookSecret) {
       return new Response(
         JSON.stringify({ error: "Unauthorized" }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    // Validate inputs
-    if (!transfer_content || !amount || typeof amount !== "number" || amount <= 0) {
+    // Bỏ qua nếu là giao dịch chuyển tiền ra
+    const transferType = String(rawBody.transferType || rawBody.transfer_type || "in").toLowerCase();
+    if (transferType === "out") {
       return new Response(
-        JSON.stringify({ error: "Missing or invalid fields. Required: transfer_content (string), amount (number > 0)" }),
+        JSON.stringify({ success: true, ignored: true, reason: "Outgoing transfer ignored" }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    const transferContent = String(
+      rawBody.content ?? rawBody.transfer_content ?? rawBody.description ?? ""
+    ).trim();
+    const rawAmount = rawBody.transferAmount ?? rawBody.transfer_amount ?? rawBody.amount ?? 0;
+    const amount = Number(rawAmount);
+    const sepayTxId = String(rawBody.id ?? rawBody.referenceCode ?? rawBody.code ?? "").trim();
+
+    if (!transferContent || !Number.isFinite(amount) || amount <= 0) {
+      return new Response(
+        JSON.stringify({
+          error: "Missing or invalid fields. Required transfer content and amount > 0",
+        }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    // Extract NNQxxx code from transfer content
-    const match = transfer_content.toUpperCase().match(/NNQ\d{3,6}/);
+    // Tách mã NNQxxx (có thể có khoảng trắng hoặc dấu gạch dưới sau NNQ)
+    const normalizedText = transferContent.toUpperCase().replace(/[^A-Z0-9]/g, " ");
+    const match = normalizedText.match(/\bNNQ\s*0*([0-9]{1,6})\b/);
     if (!match) {
       return new Response(
-        JSON.stringify({ error: "No valid NNQ code found in transfer content", transfer_content }),
+        JSON.stringify({ error: "No valid NNQ code found in transfer content", transfer_content: transferContent }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    const nnqCode = match[0];
+    const digits = match[1];
+    const nnqCode = `NNQ${digits.padStart(3, "0")}`;
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Find user by transfer_code
-    const { data: profile, error: profileError } = await supabase
+    // Chống cộng tiền trùng nếu SePay gửi lại cùng mã giao dịch
+    if (sepayTxId) {
+      const { data: existingTx } = await supabase
+        .from("topup_requests")
+        .select("id")
+        .ilike("note", `%SePayID: ${sepayTxId}%`)
+        .limit(1);
+
+      if (existingTx && existingTx.length > 0) {
+        return new Response(
+          JSON.stringify({ success: true, duplicate: true, message: "Transaction already processed" }),
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+    }
+
+    // Tìm user theo transfer_code (hỗ trợ khớp chính xác hoặc không phân biệt hoa thường)
+    const { data: profiles, error: profileError } = await supabase
       .from("profiles")
       .select("user_id, balance, display_name, transfer_code")
-      .eq("transfer_code", nnqCode)
-      .single();
+      .ilike("transfer_code", nnqCode)
+      .limit(1);
 
+    const profile = profiles?.[0];
     if (profileError || !profile) {
       return new Response(
         JSON.stringify({ error: "No user found with transfer code: " + nnqCode }),
@@ -61,16 +112,17 @@ serve(async (req) => {
       );
     }
 
-    // 🔥 KHÔNG KHUYẾN MÃI - cộng đúng số tiền nạp
-    const creditAmount = amount;
+    const creditAmount = Math.round(amount);
+    const noteText = sepayTxId
+      ? `SePayID: ${sepayTxId} | Nội dung: ${transferContent} | Số tiền: ${creditAmount.toLocaleString("vi-VN")}đ`
+      : `Nội dung: ${transferContent} | Số tiền: ${creditAmount.toLocaleString("vi-VN")}đ`;
 
-    // Create approved topup_request
     const { error: insertError } = await supabase.from("topup_requests").insert({
       user_id: profile.user_id,
       amount: creditAmount,
-      method: "Chuyển khoản ATM/ZaloPay",
+      method: "SePay tự động",
       status: "approved",
-      note: `Nội dung: ${transfer_content} | Số tiền: ${amount}đ`,
+      note: noteText,
     });
 
     if (insertError) {
@@ -81,8 +133,7 @@ serve(async (req) => {
       );
     }
 
-    // Credit balance
-    const newBalance = (profile.balance || 0) + creditAmount;
+    const newBalance = Number(profile.balance || 0) + creditAmount;
     const { error: updateError } = await supabase
       .from("profiles")
       .update({ balance: newBalance })
@@ -96,7 +147,7 @@ serve(async (req) => {
       );
     }
 
-    console.log(`✅ Nạp thành công: ${nnqCode} → ${profile.display_name} → +${creditAmount}đ`);
+    console.log(`✅ SePay nạp thành công: ${nnqCode} → ${profile.display_name} → +${creditAmount}đ`);
 
     return new Response(
       JSON.stringify({
