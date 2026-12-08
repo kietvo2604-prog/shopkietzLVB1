@@ -15,13 +15,15 @@ serve(async (req) => {
   try {
     const rawBody = await req.json().catch(() => null);
     if (!rawBody || typeof rawBody !== "object") {
+      console.error("Invalid JSON body received");
       return new Response(
         JSON.stringify({ error: "Invalid JSON body" }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    // Hỗ trợ xác thực qua header (SePay API Key / Bearer / x-api-key) hoặc secret_key trong body
+    console.log("SePay callback payload:", JSON.stringify(rawBody));
+
     const webhookSecret = Deno.env.get("TOPUP_WEBHOOK_SECRET") || Deno.env.get("SEPAY_WEBHOOK_SECRET");
     const authHeader = req.headers.get("authorization") || "";
     const bearerToken = authHeader.toLowerCase().startsWith("apikey ")
@@ -33,13 +35,13 @@ serve(async (req) => {
     const providedSecret = String(rawBody.secret_key || bearerToken || headerApiKey || "").trim();
 
     if (webhookSecret && providedSecret !== webhookSecret) {
+      console.error("Unauthorized SePay webhook attempt");
       return new Response(
         JSON.stringify({ error: "Unauthorized" }),
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    // Bỏ qua nếu là giao dịch chuyển tiền ra
     const transferType = String(rawBody.transferType || rawBody.transfer_type || "in").toLowerCase();
     if (transferType === "out") {
       return new Response(
@@ -56,6 +58,7 @@ serve(async (req) => {
     const sepayTxId = String(rawBody.id ?? rawBody.referenceCode ?? rawBody.code ?? "").trim();
 
     if (!transferContent || !Number.isFinite(amount) || amount <= 0) {
+      console.error("Missing or invalid transferContent/amount:", { transferContent, rawAmount });
       return new Response(
         JSON.stringify({
           error: "Missing or invalid fields. Required transfer content and amount > 0",
@@ -64,24 +67,28 @@ serve(async (req) => {
       );
     }
 
-    // Tách mã NNQxxx (có thể có khoảng trắng hoặc dấu gạch dưới sau NNQ)
+    // Tách mã NAP KZ + 4 số bất kỳ (hỗ trợ có hoặc không có khoảng trắng/ký tự giữa NAP, KZ và 4 số)
     const normalizedText = transferContent.toUpperCase().replace(/[^A-Z0-9]/g, " ");
-    const match = normalizedText.match(/\bNNQ\s*0*([0-9]{1,6})\b/);
+    const match = normalizedText.match(/\bNAP\s*KZ\s*([0-9]{4})\b/);
     if (!match) {
+      console.error("No valid NAP KZxxxx code found in:", transferContent);
       return new Response(
-        JSON.stringify({ error: "No valid NNQ code found in transfer content", transfer_content: transferContent }),
+        JSON.stringify({
+          error: "No valid NAP KZ code found in transfer content",
+          transfer_content: transferContent,
+        }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    const digits = match[1];
-    const nnqCode = `NNQ${digits.padStart(3, "0")}`;
+    const fourDigits = match[1];
+    const canonicalCodeWithSpace = `NAP KZ${fourDigits}`;
+    const canonicalCodeCompact = `NAPKZ${fourDigits}`;
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Chống cộng tiền trùng nếu SePay gửi lại cùng mã giao dịch
     if (sepayTxId) {
       const { data: existingTx } = await supabase
         .from("topup_requests")
@@ -97,25 +104,37 @@ serve(async (req) => {
       }
     }
 
-    // Tìm user theo transfer_code (hỗ trợ khớp chính xác hoặc không phân biệt hoa thường)
+    // Tìm profile theo transfer_code dạng "NAP KZ1234" hoặc "NAPKZ1234"
     const { data: profiles, error: profileError } = await supabase
       .from("profiles")
       .select("user_id, balance, display_name, transfer_code")
-      .ilike("transfer_code", nnqCode)
+      .in("transfer_code", [canonicalCodeWithSpace, canonicalCodeCompact])
       .limit(1);
 
-    const profile = profiles?.[0];
-    if (profileError || !profile) {
+    let profile = profiles?.[0];
+
+    // Dự phòng nếu trong DB lưu chữ thường hoặc có khoảng trắng khác
+    if (!profile && !profileError) {
+      const { data: fallbackProfiles } = await supabase
+        .from("profiles")
+        .select("user_id, balance, display_name, transfer_code")
+        .ilike("transfer_code", `%KZ%${fourDigits}%`)
+        .limit(1);
+      profile = fallbackProfiles?.[0];
+    }
+
+    if (!profile) {
+      console.error("No user found with transfer code:", canonicalCodeWithSpace);
       return new Response(
-        JSON.stringify({ error: "No user found with transfer code: " + nnqCode }),
+        JSON.stringify({ error: "No user found with transfer code: " + canonicalCodeWithSpace }),
         { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
     const creditAmount = Math.round(amount);
     const noteText = sepayTxId
-      ? `SePayID: ${sepayTxId} | Nội dung: ${transferContent} | Số tiền: ${creditAmount.toLocaleString("vi-VN")}đ`
-      : `Nội dung: ${transferContent} | Số tiền: ${creditAmount.toLocaleString("vi-VN")}đ`;
+      ? `SePayID: ${sepayTxId} | Mã: ${canonicalCodeWithSpace} | Nội dung: ${transferContent} | Số tiền: ${creditAmount.toLocaleString("vi-VN")}đ`
+      : `Mã: ${canonicalCodeWithSpace} | Nội dung: ${transferContent} | Số tiền: ${creditAmount.toLocaleString("vi-VN")}đ`;
 
     const { error: insertError } = await supabase.from("topup_requests").insert({
       user_id: profile.user_id,
@@ -147,12 +166,12 @@ serve(async (req) => {
       );
     }
 
-    console.log(`✅ SePay nạp thành công: ${nnqCode} → ${profile.display_name} → +${creditAmount}đ`);
+    console.log(`✅ SePay nạp thành công: ${canonicalCodeWithSpace} → ${profile.display_name} → +${creditAmount}đ`);
 
     return new Response(
       JSON.stringify({
         success: true,
-        transfer_code: nnqCode,
+        transfer_code: canonicalCodeWithSpace,
         user: profile.display_name,
         amount: creditAmount,
         new_balance: newBalance,
