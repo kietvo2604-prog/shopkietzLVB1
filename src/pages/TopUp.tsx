@@ -5,7 +5,7 @@ import Footer from "@/components/Footer";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/hooks/use-toast";
-import { AlertTriangle, CheckCircle, Clock, Copy, CreditCard, Landmark, Loader2, Smartphone, Wallet, XCircle } from "lucide-react";
+import { AlertTriangle, CreditCard, Landmark, Loader2 } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 
 const cardTypes = [
@@ -18,7 +18,15 @@ const cardTypes = [
 const denominations = [10000, 20000, 50000, 100000, 200000, 500000];
 const formatVND = (n: number) => n.toLocaleString("vi-VN") + "đ";
 
-type TopupRequest = { id: string; amount: number; method: string; status: string; note: string | null; created_at: string };
+type TopupRequest = {
+  id: string;
+  amount: number;
+  method: string;
+  status: string;
+  note: string | null;
+  created_at: string;
+  request_id?: string | null;
+};
 
 const StatusBadge = ({ status }: { status: string }) => {
   if (status === "approved") return <span className="text-primary font-bold">Thành công</span>;
@@ -40,7 +48,7 @@ const HistoryTable = ({ rows, title }: { rows: TopupRequest[]; title: string }) 
             <th className="px-3 py-3 text-left font-bold text-foreground">Trạng thái</th>
             <th className="px-3 py-3 text-left font-bold text-foreground">Thời gian</th>
             <th className="px-3 py-3 text-left font-bold text-foreground">Lý do</th>
-           </tr>
+          </tr>
         </thead>
         <tbody>
           {rows.length === 0 ? (
@@ -50,7 +58,7 @@ const HistoryTable = ({ rows, title }: { rows: TopupRequest[]; title: string }) 
               <td className="px-3 py-3 text-foreground">{i + 1}</td>
               <td className="px-3 py-3 text-foreground">{t.method}</td>
               <td className="px-3 py-3 text-yellow-500 font-semibold">{formatVND(t.amount)}</td>
-              <td className="px-3 py-3 text-primary font-semibold">{t.status === "approved" ? formatVND(t.amount) : "—"}</td>
+              <td className="px-3 py-3 text-primary font-semibold">{t.status === "approved" ? formatVND(Math.floor(t.amount * 0.8)) : "—"}</td>
               <td className="px-3 py-3"><StatusBadge status={t.status} /></td>
               <td className="px-3 py-3 text-muted-foreground text-xs">{new Date(t.created_at).toLocaleString("vi-VN")}</td>
               <td className="px-3 py-3 text-muted-foreground max-w-[240px] truncate">{t.note || "—"}</td>
@@ -75,15 +83,33 @@ const TopUp = () => {
   const [errors, setErrors] = useState<{ serial?: string; code?: string }>({});
   const [transferCode, setTransferCode] = useState<string | null>(null);
   const [recentTopups, setRecentTopups] = useState<TopupRequest[]>([]);
-  const [activeApi, setActiveApi] = useState("gachthefast");
+  const [activeApi, setActiveApi] = useState("muathetot");
   const currentCard = cardTypes.find((c) => c.id === selectedCard)!;
 
   const sepayContent = transferCode || "NNQ000";
   const sepayQr = useMemo(() => `https://qr.sepay.vn/img?acc=0987672604&bank=MB&amount=&des=${encodeURIComponent(sepayContent)}`, [sepayContent]);
 
   useEffect(() => {
-    supabase.from("shop_settings").select("value").eq("key", "charge_card_api").maybeSingle().then(({ data }) => setActiveApi(data?.value || "gachthefast"));
+    supabase
+      .from("shop_settings")
+      .select("value")
+      .eq("key", "charge_card_api")
+      .maybeSingle()
+      .then(({ data }) => {
+        const val = (data?.value || "muathetot").toLowerCase();
+        setActiveApi(val === "thesieure" ? "thesieure" : "muathetot");
+      });
   }, []);
+
+  const refreshTopups = async (userId: string) => {
+    const { data } = await supabase
+      .from("topup_requests")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(10);
+    setRecentTopups(data || []);
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -96,6 +122,21 @@ const TopUp = () => {
       setRecentTopups(topupRes.data || []);
     };
     fetchData();
+
+    const channel = supabase
+      .channel(`topup-requests-${user.id}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "topup_requests", filter: `user_id=eq.${user.id}` },
+        () => {
+          refreshTopups(user.id);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [user]);
 
   const handleCopy = (text: string, field: string) => {
@@ -118,27 +159,68 @@ const TopUp = () => {
 
   const handleSubmit = async () => {
     if (!validateCard()) return;
-    if (!user) { toast({ title: "Vui lòng đăng nhập", variant: "destructive" }); return; }
+    if (!user) {
+      toast({ title: "Vui lòng đăng nhập", variant: "destructive" });
+      return;
+    }
     setSubmitting(true);
-    const telcoMap: Record<string, string> = { viettel: "VIETTEL", vinaphone: "VINAPHONE", mobifone: "MOBIFONE", garena: "GARENA" };
-    const { data: insertData, error: insertError } = await supabase.from("topup_requests").insert({
-      user_id: user.id,
-      amount: selectedDenom,
-      method: `Thẻ cào ${currentCard.name}`,
-      note: `API: ${activeApi === "thesieure" ? "thesieure.com" : "gachthefast.com"} | Seri: ${serial} | Mã: ${code} | Mệnh giá: ${formatVND(selectedDenom)}`,
-    }).select("id").single();
+
+    const providerName = activeApi === "thesieure" ? "thesieure.com" : "muathetot.vn";
+    const telcoMap: Record<string, string> = {
+      viettel: "VIETTEL",
+      vinaphone: "VINAPHONE",
+      mobifone: "MOBIFONE",
+      garena: "GARENA",
+    };
+
+    const { data: insertData, error: insertError } = await supabase
+      .from("topup_requests")
+      .insert({
+        user_id: user.id,
+        amount: selectedDenom,
+        method: `Thẻ cào ${currentCard.name}`,
+        status: "pending",
+        note: `API: ${providerName} | Seri: ${serial} | Mã: ${code} | Mệnh giá: ${formatVND(selectedDenom)}`,
+      })
+      .select("id")
+      .single();
+
     if (insertError || !insertData) {
       setSubmitting(false);
       toast({ title: "Lỗi", description: "Không thể gửi yêu cầu.", variant: "destructive" });
       return;
     }
-    const { error: apiError } = await supabase.functions.invoke("charge-card", {
-      body: { telco: telcoMap[selectedCard], code, serial, amount: selectedDenom, user_id: user.id, topup_request_id: insertData.id },
+
+    const { data: fnData, error: apiError } = await supabase.functions.invoke("charge-card", {
+      body: {
+        telco: telcoMap[selectedCard],
+        code,
+        serial,
+        amount: selectedDenom,
+        face_value: selectedDenom,
+        user_id: user.id,
+        topup_request_id: insertData.id,
+      },
     });
-    toast({ title: apiError ? "⚠️ Đã gửi thẻ" : "✅ Đã gửi thẻ cào", description: "Thẻ đang được xử lý tự động. Vui lòng chờ kết quả." });
-    const { data: newTopups } = await supabase.from("topup_requests").select("*").eq("user_id", user.id).order("created_at", { ascending: false }).limit(10);
-    setRecentTopups(newTopups || []);
-    setSerial(""); setCode(""); setErrors({}); setSubmitting(false);
+
+    if (apiError || fnData?.success === false) {
+      toast({
+        title: "⚠️ Gửi thẻ gặp sự cố",
+        description: fnData?.message || apiError?.message || "Vui lòng kiểm tra lại cấu hình cổng nạp thẻ.",
+        variant: "destructive",
+      });
+    } else {
+      toast({
+        title: "✅ Đã gửi thẻ cào",
+        description: `Đã gửi qua ${providerName}. Hệ thống đang chờ phản hồi kết quả.`,
+      });
+    }
+
+    await refreshTopups(user.id);
+    setSerial("");
+    setCode("");
+    setErrors({});
+    setSubmitting(false);
   };
 
   return (
@@ -153,10 +235,7 @@ const TopUp = () => {
               <p className="text-sm font-bold text-foreground">❗ +) VUI LÒNG NHẬP ĐÚNG NỘI DUNG CHUYỂN KHOẢN VÀ TÀI KHOẢN, NẾU SAI ND THÌ LIÊN HỆ ADMIN ĐỂ ĐƯỢC HỖ TRỢ SỚM NHẤT.</p>
               <p className="text-sm text-muted-foreground">Min BANK là 10k, chuyển thấp hơn sẽ không được cộng. Nhập đúng số tài khoản, số tiền và nội dung chuyển khoản để hệ thống tự động xác nhận.</p>
             </section>
-            
-            {/* ĐÃ XOÁ BẢNG KHUYẾN MÃI */}
-            
-            {/* Chỉ giữ SePay */}
+
             <section className="bg-card border border-border p-6 neon-card space-y-5">
               <h2 className="text-xl font-bold text-foreground flex items-center gap-2">
                 <Landmark className="w-5 h-5 text-primary" /> Nạp tiền theo hoá đơn
@@ -170,10 +249,10 @@ const TopUp = () => {
                   <div className="space-y-2">
                     <p className="text-sm text-muted-foreground">Nội dung chuyển khoản</p>
                     <code className="block text-lg md:text-xl lg:text-2xl font-bold text-yellow-500 bg-muted px-3 py-1.5 rounded-lg inline-block mx-auto tracking-normal">
-                     {sepayContent}
-                     </code>
-                    <button 
-                      onClick={() => handleCopy(sepayContent, "sepay")} 
+                      {sepayContent}
+                    </code>
+                    <button
+                      onClick={() => handleCopy(sepayContent, "sepay")}
                       className="px-5 py-2.5 galaxy-button rounded-lg text-primary-foreground text-sm font-bold mt-3"
                     >
                       {copiedField === "sepay" ? "✅ Đã copy" : "📋 Copy nội dung"}
@@ -190,14 +269,19 @@ const TopUp = () => {
                 </div>
               </div>
             </section>
-            
+
             {user && <HistoryTable rows={recentTopups.filter(t => !t.method.includes("Thẻ cào"))} title="Lịch sử nạp ngân hàng" />}
           </>
         ) : (
           <>
             <div className="grid lg:grid-cols-[1.4fr_1fr] gap-6">
               <section className="bg-card border border-border p-6 neon-card space-y-5">
-                <div className="flex items-center justify-between"><h1 className="text-xl font-bold text-foreground">Nạp Thẻ</h1><span className="text-xs border border-primary text-primary px-3 py-1 rounded-full">API đang hoạt động: {activeApi === "thesieure" ? "thesieure.com" : "gachthefast.com"}</span></div>
+                <div className="flex items-center justify-between">
+                  <h1 className="text-xl font-bold text-foreground">Nạp Thẻ</h1>
+                  <span className="text-xs border border-primary text-primary px-3 py-1 rounded-full">
+                    API đang hoạt động: {activeApi === "thesieure" ? "thesieure.com" : "muathetot.vn"}
+                  </span>
+                </div>
                 <div className="grid sm:grid-cols-[160px_1fr] gap-3 items-center"><label className="font-bold text-sm">Loại thẻ</label><select value={selectedCard} onChange={e => setSelectedCard(e.target.value)} className="bg-muted border border-border py-3 px-4 text-foreground rounded-md">{cardTypes.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
                 <div className="grid sm:grid-cols-[160px_1fr] gap-3 items-center"><label className="font-bold text-sm">Mệnh giá</label><select value={selectedDenom} onChange={e => setSelectedDenom(Number(e.target.value))} className="bg-muted border border-border py-3 px-4 text-foreground rounded-md">{denominations.map(d => <option key={d} value={d}>{formatVND(d)}</option>)}</select></div>
                 <div className="grid sm:grid-cols-[160px_1fr] gap-3 items-center"><label className="font-bold text-sm">Serial</label><div><input value={serial} onChange={e => { setSerial(e.target.value.replace(/\D/g, "")); setErrors(p => ({...p, serial: undefined})); }} placeholder="Nhập serial thẻ" className="w-full bg-muted border border-border py-3 px-4 rounded-md" />{errors.serial && <p className="text-xs text-destructive mt-1">{errors.serial}</p>}</div></div>
